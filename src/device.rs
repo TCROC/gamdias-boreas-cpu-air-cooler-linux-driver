@@ -1,132 +1,74 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2024 BOREAS Linux Project Contributors
 
-use chrono::Local;
-use hidapi::{
-    HidApi, 
-    HidDevice
-};
-use notify_rust::Notification;
+use std::env;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Error, ErrorKind, Write};
+use std::os::fd::FromRawFd;
+use std::path::Path;
+use std::process;
 
-use crate::data::PRODUCTS;
-use crate::protocol::boreas_protocol::{
-    build_init_packet, 
-    build_fan_packet, 
-    build_temperature_packet
-};
+use crate::protocol::boreas_protocol::PACKET_SIZE;
 
+/// First descriptor passed by systemd, see sd_listen_fds(3).
+const SYSTEMD_FIRST_FD: i32 = 3;
+
+/// An open connection to the display.
 pub struct BoreasDevice {
-    vendor_id: u16,
-    product_id: u16,
-    device: Option<HidDevice>
+    file: File,
 }
 
 impl BoreasDevice {
-    pub fn new() -> Self {
-        Self {
-            vendor_id: 0,
-            product_id: 0,
-            device: None
-        }
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.device.is_some()
-    }
-
-    pub fn connect(&mut self) -> bool {
-        if self.device.is_some() {
-            return true;
+    /// Takes over the display that systemd opened for us (`OpenFile=` in the
+    /// service file), so this process never needs permission to open it.
+    pub fn from_systemd() -> io::Result<Self> {
+        let var = |name: &str| env::var(name).ok();
+        if !is_handover_for(process::id(), var("LISTEN_PID"), var("LISTEN_FDS")) {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                "systemd did not hand over a display (to run by hand, use --device /dev/hidrawN)",
+            ));
         }
 
-        let api = match HidApi::new() {
-            Ok(api) => api,
-            Err(_) => return false,
-        };
+        // SAFETY: systemd guarantees that descriptor 3 is open and ours when
+        // LISTEN_PID is our PID and LISTEN_FDS is 1. Nothing else here uses it,
+        // and this function is called once.
+        let file = unsafe { File::from_raw_fd(SYSTEMD_FIRST_FD) };
+        Ok(Self { file })
+    }
 
-        for device_info in api.device_list() {
-            if device_info.vendor_id() == 0x1b80 
-                && PRODUCTS.contains(&device_info.product_id()) 
-                && device_info.interface_number() == 0 {
-                    // Attempt to open the device using its path
-                    if let Ok(dev) = device_info.open_device(&api) {
-                        self.vendor_id = device_info.vendor_id();
-                        self.product_id = device_info.product_id();
-                        self.device = Some(dev);
-                        return true;
-                    }
-            }
+    /// Opens the display directly, for running by hand.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        Ok(Self { file })
+    }
+
+    pub fn send(&mut self, packet: &[u8; PACKET_SIZE]) -> io::Result<()> {
+        // One write is one HID report, so it must not be split up.
+        let written = self.file.write(packet)?;
+        if written != packet.len() {
+            return Err(Error::new(ErrorKind::WriteZero, "display took only part of a message"));
         }
-
-        false
-    }
-
-    pub fn disconnect(&mut self) {
-        self.device = None;
-    }
-
-    pub fn send_packet(&self, packet: &[u8; 64]) -> bool {
-        let Some(ref dev) = self.device else { return false; };
-        dev.write(packet).is_ok()
-    }
-
-    pub fn initialize(&self) -> bool {
-        self.send_packet(&build_init_packet())
-    }
-
-    pub fn display_temperature(&self, temperature: f64, celsius: bool, flashing: bool) -> bool {
-        let mut triggered: bool = false;
-        if !triggered {
-            trigger_alert(temperature, celsius, &mut triggered);
-        }
-        self.send_packet(&build_temperature_packet(temperature, celsius, flashing))
-    }
-
-    pub fn display_fan_speed(&self, rpm: i32, flashing: bool) -> bool {
-        self.send_packet(&build_fan_packet(rpm, flashing))
+        Ok(())
     }
 }
 
-impl Drop for BoreasDevice {
-    fn drop(&mut self) {
-        self.disconnect();
-    }
+fn is_handover_for(pid: u32, listen_pid: Option<String>, listen_fds: Option<String>) -> bool {
+    listen_pid.and_then(|v| v.parse().ok()) == Some(pid) && listen_fds.as_deref() == Some("1")
 }
 
-fn trigger_alert(temperature: f64, celsius: bool, triggered: &mut bool) {
-    if celsius {
-        if temperature > 95.0 { 
-            spawn_notification(
-                "High CPU Usage Alert", 
-                &format!("CPU Temp > 95.0°C\nPerformance may slowdown\n(@{})", Local::now()), 
-                "dialog-warning", 
-                0
-            );
-            *triggered = true;
-        } else {
-            *triggered = false;
-        }
-    } else {
-        if temperature > 203.0 {
-            spawn_notification(
-                "High CPU Usage Alert", 
-                &format!("CPU Temp > 203.0°F\nPerformance may slowdown\n(@{})", Local::now()), 
-                "dialog-warning", 
-                0
-            );
-            *triggered = true;
-        } else {
-            *triggered = false;
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn spawn_notification(summary: &str, body: &str, icon: &str, timeout: i32) {
-    Notification::new()
-        .summary(summary)
-        .body(body)
-        .icon(icon)
-        .timeout(timeout)
-        .show()
-        .expect("Error showing the CPU Temperature Alarm notification.");
+    #[test]
+    fn accepts_only_one_descriptor_meant_for_this_process() {
+        let s = |v: &str| Some(v.to_owned());
+        assert!(is_handover_for(42, s("42"), s("1")));
+        assert!(!is_handover_for(42, s("41"), s("1")));
+        assert!(!is_handover_for(42, s("42"), s("2")));
+        assert!(!is_handover_for(42, s("42"), s("0")));
+        assert!(!is_handover_for(42, s("junk"), s("1")));
+        assert!(!is_handover_for(42, None, None));
+    }
 }

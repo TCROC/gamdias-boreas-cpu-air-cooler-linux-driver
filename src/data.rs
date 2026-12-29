@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2024 BOREAS Linux Project Contributors
 
-pub const PRODUCTS: [u16; 2] = [
-    0xB554, 0xB53A
-];
-
 pub const CPU_TEM0: [&str; 3] = [
     "coretemp", "k10temp", "zenpower"
 ];

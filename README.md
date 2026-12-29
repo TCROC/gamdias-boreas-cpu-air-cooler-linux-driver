@@ -1,160 +1,70 @@
-# GAMDIAS BOREAS CPU Air Cooler Linux Driver
+# BOREAS cooler display for Linux
 
-A Linux daemon for the GAMDIAS BOREAS CPU Air Cooler with digital display. This device is typically bundled with GAMDIAS CPU coolers and only comes with Windows software ([ZEUS CAST](https://drive.google.com/drive/folders/10FubPWd7OuR8bmZIC5IZPwABQP7xhAXr)).
+Shows the CPU temperature on the digital display of GAMDIAS BOREAS air coolers, including the Rosewill RWGCM2-51D.
 
-This project provides a native Linux solution to display CPU temperature and fan speed on the device.
+This is a modified fork of [yanfuzhou/gamdias-boreas-cpu-air-cooler-linux-driver](https://github.com/yanfuzhou/gamdias-boreas-cpu-air-cooler-linux-driver) (changed December 2026). It is unofficial, and not affiliated with GAMDIAS or Rosewill.
 
-| CPU Air Cooler | USB ID | Supported |
+| CPU Air Cooler | USB ID | Status |
 |-|-|-|
-| [BOREAS P2-62D](https://www.gamdias.com/en/component/cooler/BOREAS_P2-62D) | `1B80:B53A` | Yes |
-| [BOREAS M2-51D](https://www.gamdias.com/en/component/cooler/BOREAS_M2-51D) | `1B80:B554` | Yes |
-| [BOREAS E2-41D](https://www.gamdias.com/en/component/cooler/BOREAS_E2-41D) | `????:????` | No |
-| [CHIONE E4-240 V2](https://www.gamdias.com/en/component/cooler/CHIONE_E4-240_V2) | `????:????` | No |
-| [CHIONE E4-360 V2](https://www.gamdias.com/en/component/cooler/CHIONE_E4-360_V2) | `????:????` | No |
+| Rosewill RWGCM2-51D | `1B80:B554` | Tested with this fork |
+| [GAMDIAS BOREAS M2-51D](https://www.gamdias.com/en/component/cooler/BOREAS_M2-51D) | `1B80:B554` | Supported by the original, not retested |
+| [GAMDIAS BOREAS P2-62D](https://www.gamdias.com/en/component/cooler/BOREAS_P2-62D) | `1B80:B53A` | Supported by the original, not retested |
 
-## Features
+## What this fork changes
 
-- Display CPU temperature in Celsius or Fahrenheit
-- Display CPU fan speed in RPM
-- Rotate between multiple display modes on a configurable timer
-- Auto-detection of CPU temperature and fan sensors
-- Runs as a systemd daemon
-- JSON configuration file
+- No third-party packages, only the Rust standard library.
+- The driver runs as a temporary, unprivileged user. systemd opens the display and hands over the connection, so the driver cannot open any hardware device or reach the network. It runs in its own nearly empty filesystem: it sees itself, the three shared libraries it needs, and what systemd provides (`/sys`, `/proc`, basic `/dev` entries and the logging sockets), but no other files or programs on the system.
+- The display blinks when the CPU stays hot. This replaces the desktop notification, which could crash the driver.
+- It starts, stops and reconnects along with the display.
+- Options replace the JSON configuration file. Switching between temperature and fan speed on a timer was removed.
 
-## Hardware
+## Install
 
-- **Device**: GAMDIAS BOREAS M2-51D/P2-62D Digital Display
-- **USB ID**: `1B80:B554/B53A`
-- **Protocol**: USB HID
-- **Display**: 4-digit 7-segment with temperature/fan icons
-
-## Prerequisites
-
-- rustc 1.97.1 (8bab26f4f 2026-07-14)
-- cargo 1.97.1 (c980f4866 2026-06-30)
-- Linux kernel with hwmon support
-
-### Install Rust
+Needs Rust 1.85 or newer, and systemd 254 or newer.
 
 ```bash
-# Arch Linux
-sudo pacman -S rustup
-rustup default stable
+./install/install.sh
 ```
 
-## Building
+Run it without `sudo`; it asks for your password when needed. It adds these files, and `./install/uninstall.sh` removes them:
+
+- `/usr/local/lib/boreas/` (the program, in a folder that is all the service can see)
+- `/etc/systemd/system/boreas.service`
+- `/etc/udev/rules.d/99-boreas.rules`
+
+The library paths in `boreas.service` are for Debian, Ubuntu and Pop!_OS on x86-64. The installer stops if they do not fit your system.
+
+To update, pull the new version, review it, and run `install.sh` again.
+
+## Settings
+
+Run `sudo systemctl edit --full boreas`, change the `ExecStart=` line, then run `sudo systemctl restart boreas`. Running `install.sh` again restores the defaults.
+
+| Option | Effect |
+|-|-|
+| `--fahrenheit` | Show °F instead of °C |
+| `--fan` | Show the CPU fan speed instead of the temperature |
+| `--alarm CELSIUS` | Blink after 3 seconds at or above this temperature (the service uses 95) |
+
+## Troubleshooting
+
+```bash
+systemctl status boreas      # is it running?
+journalctl -u boreas -b      # messages since boot
+ls -l /dev/boreas            # was the display found?
+```
+
+To try it without installing, stop the service, then:
 
 ```bash
 cargo build --release
+sudo setfacl -m u:$USER:rw /dev/hidrawN      # N: see grep BOREAS /sys/class/hidraw/*/device/uevent
+./target/release/boreas --device /dev/hidrawN --test
 ```
 
-## Installation
+## Fan speed
 
-### 1. Build and Install Binary
-
-```bash
-sudo cp target/release/boreas /usr/local/lib/boreas
-sudo ln -sf /usr/local/lib/boreas /usr/local/bin/boreas
-```
-
-### 2. Install udev Rules (for non-root access)
-
-```bash
-sudo cp install/99-boreas.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-```
-
-### 3. Install Configuration
-
-```bash
-sudo mkdir -p /etc/boreas
-sudo cp config.json /etc/boreas/
-```
-
-### 4. Install systemd Service
-
-```bash
-sudo cp install/boreas.service /etc/systemd/system/
-# run as root user
-su - root
-systemctl daemon-reload
-systemctl enable --now boreas
-```
-
-## Configuration
-
-Edit `/etc/boreas/config.json`:
-
-```json
-{
-  "UpdateIntervalMs": 500,
-  "Sensors": {
-    "CpuTempPath": null,
-    "CpuFanPath": null
-  },
-  "Display": [
-    {
-      "Mode": "CpuTempCelsius",
-      "DurationSeconds": 10
-    },
-    {
-      "Mode": "CpuFanSpeed",
-      "DurationSeconds": 6
-    }
-  ]
-}
-```
-
-### Options
-
-| Field | Description |
-|-------|-------------|
-| `UpdateIntervalMs` | How often to update the display (milliseconds) |
-| `CpuTempPath` | Path to temperature sensor, or `null` for auto-detect |
-| `CpuFanPath` | Path to fan sensor, or `null` for auto-detect |
-| `Display` | List of display modes to rotate through |
-
-### Display Modes
-
-- `CpuTempCelsius` - CPU temperature in °C
-- `CpuTempFahrenheit` - CPU temperature in °F
-- `CpuFanSpeed` - CPU fan speed in RPM
-
-## Usage
-
-```bash
-# Run with default config
-boreas
-
-# Run with custom config
-boreas /path/to/config.json
-
-# List available sensors
-boreas --list-sensors
-
-# Generate sample config
-boreas --generate-config
-
-# Run display test
-boreas --test
-```
-
-## Fan Speed Monitoring
-
-The device itself does not read fan speed - it only displays what you send it. Fan speed is read from Linux hwmon sensors.
-
-### Finding Your Fan Sensor
-
-Many motherboards require a specific kernel module to expose fan sensors:
-
-```bash
-# List available sensors
-boreas --list-sensors
-
-# Check loaded hwmon drivers
-ls /sys/class/hwmon/*/name
-```
+The display only shows what it is sent. Fan speed comes from the motherboard, and Linux often needs an extra kernel module to read it. `--fan` uses the first fan of the first supported sensor chip, which may not be the CPU fan on every motherboard.
 
 ### Gigabytes Motherboards (IT87)
 
@@ -213,28 +123,12 @@ The USB HID protocol was reverse-engineered from the Windows [ZEUS CAST](https:/
 - No decimal point
 - Shows fan icon
 
-## Troubleshooting
-
-### Device not found
-
-1. Check the device is connected: `lsusb | grep 1b80`
-2. Check udev rules are installed: `ls /etc/udev/rules.d/99-boreas.rules`
-3. Reload udev: `sudo udevadm control --reload-rules && sudo udevadm trigger`
-
-### No fan sensor detected
-
-1. Run `boreas --list-sensors` to see available sensors
-2. Install appropriate hwmon driver for your motherboard
-3. Manually specify the fan path in config.json
-
 ## License
 
-This project is licensed under the GNU General Public License v3.0 - see the COPYING file for details.
+GNU General Public License v3.0 or later, see [COPYING](COPYING).
 
 ## Acknowledgments
 
 - GAMDIAS BOREAS P2-62D Linux Driver by [Riaan Aspeling](https://github.com/RiaanAspeling/gamdias-boreas-P2-62D-linux)
 - Protocol reverse-engineered from GAMDIAS [ZEUS CAST](https://drive.google.com/drive/folders/10FubPWd7OuR8bmZIC5IZPwABQP7xhAXr) Windows application
-- Uses [hidapi - Rust](https://docs.rs/hidapi/latest/hidapi/) for USB HID communication
-- NCT6687 driver by [Frederic BOLTZ](https://github.com/Fred78290/nct6687d)
-- IT87 driver by [Frank Crawford](https://github.com/frankcrawford/it87)
+- Original Linux driver by [yanfuzhou](https://github.com/yanfuzhou/gamdias-boreas-cpu-air-cooler-linux-driver)

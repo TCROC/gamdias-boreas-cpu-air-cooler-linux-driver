@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2024 BOREAS Linux Project Contributors
 
-mod configuration;
+mod alarm;
 mod data;
 mod device;
 mod protocol;
@@ -9,355 +9,176 @@ mod sensor;
 
 use std::{
     env,
-    fs,
-    io::{
-        self, 
-        Write
-    },
-    path::{
-        Path, 
-        PathBuf
-    },
-    process, 
-    sync::{
-        atomic::{
-            AtomicBool, 
-            Ordering
-        }, 
-        Arc
-    },
-    thread,  
-    time::{
-        Duration, 
-        Instant
-    }
+    error::Error,
+    path::PathBuf,
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
 };
 
-use signal_hook::{
-    consts::signal::{
-        SIGINT, 
-        SIGTERM
-    },
-    iterator::Signals
-};
-
-use crate::configuration::{
-    BoreasConfig, 
-    DisplayItem, 
-    DisplayMode
-};
+use crate::alarm::Alarm;
 use crate::device::BoreasDevice;
-use crate::protocol::boreas_protocol::celsius_to_fahrenheit;
+use crate::protocol::boreas_protocol::{
+    build_blank_packet, build_fan_packet, build_init_packet, build_temperature_packet,
+    celsius_to_fahrenheit,
+};
 use crate::sensor::SensorReader;
 
-fn main() {
-    process::exit(run());
+const UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+const ALARM_DELAY: Duration = Duration::from_secs(3);
+
+const HELP: &str = "\
+Shows the CPU temperature on a GAMDIAS BOREAS / Rosewill RWGCM2-51D cooler.
+
+Usage: boreas [OPTIONS]
+
+  --fahrenheit     Show °F instead of °C
+  --fan            Show the CPU fan speed instead of the temperature
+  --alarm CELSIUS  Blink after 3 seconds at or above this temperature
+  --device PATH    Open this display, instead of the one systemd hands over
+  --test           Show a few fixed values, then exit
+  -h, --help       Show this help";
+
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    fahrenheit: bool,
+    fan: bool,
+    alarm: Option<f64>,
+    device: Option<PathBuf>,
+    test: bool,
+    help: bool,
 }
 
-fn run() -> i32 {
-    let args: Vec<String> = env::args().skip(1).collect();
-
-    if let Some(first) = args.first() {
-        match first.to_ascii_lowercase().as_str() {
-            "--help" | "-h" => {
-                print_help();
-                return 0;
+impl Options {
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+            match arg.as_str() {
+                "--fahrenheit" => options.fahrenheit = true,
+                "--fan" => options.fan = true,
+                "--alarm" => {
+                    let text = value()?;
+                    let celsius = text.parse().ok().filter(|c| (1.0..=150.0).contains(c));
+                    options.alarm =
+                        Some(celsius.ok_or(format!("--alarm: '{text}' is not from 1 to 150"))?);
+                }
+                "--device" => options.device = Some(value()?.into()),
+                "--test" => options.test = true,
+                "-h" | "--help" => options.help = true,
+                _ => return Err(format!("unknown option '{arg}' (see --help)")),
             }
-            "--list-sensors" => {
-                list_sensors();
-                return 0;
-            }
-            "--generate-config" => {
-                let path = args.get(1).map(String::as_str).unwrap_or("config.json");
-                return generate_config(path);
-            }
-            "--test" => return run_test(),
-            _ => {}
         }
+        if options.fan && (options.fahrenheit || options.alarm.is_some()) {
+            return Err("--fan cannot be combined with --fahrenheit or --alarm".to_owned());
+        }
+        Ok(options)
     }
+}
 
-    let requested_config = args
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/boreas/config.json"));
-
-    let config_file = match resolve_config_file(&requested_config) {
-        Some(path) => path,
-        None => {
-            eprintln!("Configuration file not found: {}", requested_config.display());
-            eprintln!("Run with --generate-config to create a sample configuration.");
-            return 1;
-        }
-    };
-
-    let config = match BoreasConfig::load(&config_file) {
-        Ok(config) => {
-            println!("Loaded configuration from: {}", config_file.display());
-            config
-        }
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Failed to load configuration: {err}");
-            return 1;
+            eprintln!("boreas: {err}");
+            ExitCode::FAILURE
         }
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let options = Options::parse(env::args().skip(1))?;
+    if options.help {
+        println!("{HELP}");
+        return Ok(());
+    }
+
+    let mut device = match &options.device {
+        Some(path) => BoreasDevice::open(path)
+            .map_err(|err| format!("cannot open {}: {err}", path.display()))?,
+        None => BoreasDevice::from_systemd()?,
     };
+    device.send(&build_init_packet())?;
 
-    let running = Arc::new(AtomicBool::new(true));
-    if let Err(err) = install_signal_handlers(Arc::clone(&running)) {
-        eprintln!("Failed to install signal handlers: {err}");
-        return 1;
+    if options.test {
+        return run_test(&mut device);
     }
 
-    run_daemon(config, &running)
+    let result = run_display(&mut device, &options);
+    // Only a failure gets here. Do not leave an outdated reading on show.
+    let _ = device.send(&build_blank_packet());
+    result
 }
 
-fn resolve_config_file(requested: &Path) -> Option<PathBuf> {
-    if requested.exists() {
-        return Some(requested.to_path_buf());
+/// Updates the display until something fails or the process is stopped. There
+/// is no reconnecting here: systemd starts the service again when needed.
+fn run_display(device: &mut BoreasDevice, options: &Options) -> Result<(), Box<dyn Error>> {
+    let sensor = if options.fan {
+        SensorReader::cpu_fan().ok_or("no running CPU fan sensor found")?
+    } else {
+        SensorReader::cpu_temperature().ok_or("no CPU temperature sensor found")?
+    };
+    println!("Showing {}", sensor.path().display());
+
+    let mut alarm = Alarm::new(options.alarm, ALARM_DELAY);
+    loop {
+        let reading = sensor.read()?;
+        let packet = if options.fan {
+            build_fan_packet(reading, false)
+        } else {
+            let celsius = f64::from(reading) / 1000.0;
+            let blink = alarm.update(celsius, Instant::now());
+            temperature_packet(celsius, options.fahrenheit, blink)
+        };
+        device.send(&packet)?;
+        thread::sleep(UPDATE_INTERVAL);
     }
-
-    let local_config = env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("config.json")));
-
-    local_config.filter(|path| path.exists())
 }
 
-fn install_signal_handlers(running: Arc<AtomicBool>) -> io::Result<()> {
-    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+fn temperature_packet(celsius: f64, fahrenheit: bool, blink: bool) -> [u8; 64] {
+    let shown = if fahrenheit { celsius_to_fahrenheit(celsius) } else { celsius };
+    build_temperature_packet(shown, !fahrenheit, blink)
+}
 
-    thread::spawn(move || {
-        if let Some(signal) = signals.forever().next() {
-            match signal {
-                SIGINT => println!("Shutdown requested..."),
-                SIGTERM => println!("SIGTERM received, shutting down..."),
-                _ => {}
-            }
-            running.store(false, Ordering::SeqCst);
-        }
-    });
-
+fn run_test(device: &mut BoreasDevice) -> Result<(), Box<dyn Error>> {
+    let steps = [
+        ("42.5 °C", temperature_packet(42.5, false, false)),
+        ("98.6 °F", temperature_packet(37.0, true, false)),
+        ("100.0 °C, blinking", temperature_packet(100.0, false, true)),
+        ("1234 RPM", build_fan_packet(1234, false)),
+        ("blank", build_blank_packet()),
+    ];
+    for (name, packet) in steps {
+        println!("Now showing: {name}");
+        device.send(&packet)?;
+        thread::sleep(Duration::from_secs(3));
+    }
     Ok(())
 }
 
-fn run_daemon(config: BoreasConfig, running: &AtomicBool) -> i32 {
-    let sensors = SensorReader::new(
-        config.sensors.cpu_temp_path.clone().map(PathBuf::from),
-        config.sensors.cpu_fan_path.clone().map(PathBuf::from),
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    println!(
-        "CPU Temp sensor: {}",
-        sensors
-            .cpu_temp_path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "not found".to_owned())
-    );
-    println!(
-        "CPU Fan sensor: {}",
-        sensors
-            .cpu_fan_path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "not found".to_owned())
-    );
-
-    let mut device = BoreasDevice::new();
-    println!("Connecting to BOREAS display...");
-
-    let mut retry_count = 0u64;
-    while !device.connect() && running.load(Ordering::SeqCst) {
-        retry_count += 1;
-        if retry_count % 10 == 1 {
-            println!("Device not found, waiting...");
-        }
-        thread::sleep(Duration::from_secs(1));
+    fn parse(line: &str) -> Result<Options, String> {
+        Options::parse(line.split_whitespace().map(str::to_owned))
     }
 
-    if !running.load(Ordering::SeqCst) {
-        return 0;
+    #[test]
+    fn reads_options() {
+        assert_eq!(parse(""), Ok(Options::default()));
+        let options = parse("--fahrenheit --alarm 95 --device /dev/hidraw2").unwrap();
+        assert!(options.fahrenheit);
+        assert_eq!(options.alarm, Some(95.0));
+        assert_eq!(options.device, Some("/dev/hidraw2".into()));
     }
 
-    println!("Connected to BOREAS display");
-    let _ = device.initialize();
-
-    let mut current_display_index = 0usize;
-    let mut last_rotation = Instant::now();
-    println!("Starting display loop...");
-
-    while running.load(Ordering::SeqCst) {
-        if config.display.len() > 1 {
-            let duration_seconds = config.display[current_display_index].duration_seconds;
-            if last_rotation.elapsed() >= Duration::from_secs(duration_seconds) {
-                current_display_index = (current_display_index + 1) % config.display.len();
-                last_rotation = Instant::now();
-            }
-        }
-
-        let display_item = config
-            .display
-            .get(current_display_index)
-            .cloned()
-            .unwrap_or_else(DisplayItem::default);
-
-        let sent = match display_item.mode {
-            DisplayMode::CpuTempCelsius => sensors
-                .read_cpu_temperature()
-                .map(|temp| device.display_temperature(temp, true, false))
-                .unwrap_or(true),
-
-            DisplayMode::CpuTempFahrenheit => sensors
-                .read_cpu_temperature()
-                .map(|temp| {
-                    device.display_temperature(
-                        celsius_to_fahrenheit(temp),
-                        false,
-                        false,
-                    )
-                })
-                .unwrap_or(true),
-
-            DisplayMode::CpuFanSpeed => sensors
-                .read_cpu_fan_speed()
-                .map(|rpm| device.display_fan_speed(rpm, false))
-                .unwrap_or(true),
-        };
-
-        if !sent && !device.is_connected() {
-            println!("Reconnecting...");
-            let _ = device.connect();
-        }
-
-        thread::sleep(Duration::from_millis(config.update_interval_ms));
-    }
-
-    println!("Daemon stopped.");
-    0
-}
-
-fn print_help() {
-    println!(
-        "BOREAS Display Daemon - Linux driver for GAMDIAS BOREAS M2-51D\n\
-         \n\
-         Usage: boreas [OPTIONS] [CONFIG_FILE]\n\
-         \n\
-         Arguments:\n\
-           CONFIG_FILE          Path to config file (default: /etc/boreas/config.json)\n\
-         \n\
-         Options:\n\
-           -h, --help           Show this help message\n\
-           --list-sensors       List available sensors on this system\n\
-           --generate-config    Generate a sample configuration file\n\
-           --test               Run a quick display test\n\
-         \n\
-         Examples:\n\
-           boreas                           Run with default config\n\
-           boreas ./config.json             Run with custom config\n\
-           boreas --generate-config         Create sample config.json\n\
-           boreas --list-sensors            Show available sensors"
-    );
-}
-
-fn list_sensors() {
-    println!("Available sensors:\n");
-
-    for sensor in SensorReader::list_available_sensors() {
-        let value = fs::read_to_string(&sensor.path)
-            .ok()
-            .and_then(|content| content.trim().parse::<i64>().ok())
-            .map(|raw| {
-                if sensor.sensor_type == "temperature" {
-                    format!("{:.1}°C", raw as f64 / 1000.0)
-                } else {
-                    format!("{raw} RPM")
-                }
-            })
-            .unwrap_or_else(|| "?".to_owned());
-
-        println!(
-            "  [{:<12}] {:<15} {}",
-            sensor.sensor_type,
-            sensor.name,
-            sensor.path.display()
-        );
-        println!("               Current value: {value}");
-    }
-}
-
-fn generate_config(path: &str) -> i32 {
-    let path = Path::new(path);
-
-    if path.exists() {
-        print!("File {} exists. Overwrite? [y/N] ", path.display());
-        let _ = io::stdout().flush();
-
-        let mut answer = String::new();
-        if io::stdin().read_line(&mut answer).is_err()
-            || !answer.trim().eq_ignore_ascii_case("y")
-        {
-            println!("Cancelled.");
-            return 0;
+    #[test]
+    fn rejects_mistakes() {
+        for line in ["--alarm", "--alarm hot", "--alarm NaN", "--alarm 950", "--bogus",
+                     "--fan --alarm 95"] {
+            assert!(parse(line).is_err(), "{line}");
         }
     }
-
-    match BoreasConfig::save_sample(path) {
-        Ok(()) => {
-            println!("Sample configuration written to: {}", path.display());
-            0
-        }
-        Err(err) => {
-            eprintln!("Failed to write sample configuration: {err}");
-            1
-        }
-    }
-}
-
-fn run_test() -> i32 {
-    println!("BOREAS Display Test\n===================");
-
-    let mut device = BoreasDevice::new();
-
-    if !device.connect() {
-        eprintln!("Failed to connect to device.");
-        return 1;
-    }
-
-    println!("Connected!");
-    let _ = device.initialize();
-
-    println!("Test 1: Celsius 42.5°C");
-    let _ = device.display_temperature(42.5, true, false);
-    thread::sleep(Duration::from_secs(2));
-
-    println!("Test 2: Celsius 95.1°C");
-    let _ = device.display_temperature(95.1, true, false);
-    thread::sleep(Duration::from_secs(2));
-
-    println!("Test 3: Fahrenheit 98.6°F");
-    let _ = device.display_temperature(98.6, false, false);
-    thread::sleep(Duration::from_secs(2));
-
-    println!("Test 4: Fahrenheit 203.1°F");
-    let _ = device.display_temperature(203.1, false, false);
-    thread::sleep(Duration::from_secs(2));
-
-    println!("Test 5: Fan 1234 RPM");
-    let _ = device.display_fan_speed(1234, false);
-    thread::sleep(Duration::from_secs(2));
-
-    println!("Test 6: Live sensors...");
-    let sensors = SensorReader::new(None, None);
-
-    if let Some(temp) = sensors.read_cpu_temperature() {
-        println!("  CPU Temp: {temp:.1}°C");
-        let _ = device.display_temperature(temp, true, false);
-        thread::sleep(Duration::from_secs(2));
-    }
-
-    if let Some(fan) = sensors.read_cpu_fan_speed() {
-        println!("  CPU Fan: {fan} RPM");
-        let _ = device.display_fan_speed(fan, false);
-        thread::sleep(Duration::from_secs(2));
-    }
-
-    println!("Test complete!");
-    0
 }

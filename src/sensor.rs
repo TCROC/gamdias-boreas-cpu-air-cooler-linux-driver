@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2024 BOREAS Linux Project Contributors
 
+use std::io;
 use std::path::{
     Path, 
     PathBuf
@@ -17,153 +18,30 @@ use crate::data::{
 };
 
 pub struct SensorReader {
-    cpu_temp_path: Option<PathBuf>,
-    cpu_fan_path: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SensorInfo {
-    pub path: PathBuf,
-    pub name: String,
-    pub sensor_type: String,
+    path: PathBuf,
 }
 
 impl SensorReader {
-    pub fn new(
-        cpu_temp_path: Option<PathBuf>,
-        cpu_fan_path: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            cpu_temp_path: cpu_temp_path.or_else(Self::detect_cpu_temp_path),
-            cpu_fan_path: cpu_fan_path.or_else(Self::detect_cpu_fan_path),
-        }
+    pub fn cpu_temperature() -> Option<Self> {
+        let hwmon = find_sensor_path(&CPU_TEM0).or_else(|| find_sensor_path(&CPU_TEM1))?;
+        validate_path(hwmon, "temp1_input").map(|path| Self { path })
     }
 
-    pub fn cpu_temp_path(&self) -> Option<&Path> {
-        self.cpu_temp_path.as_deref()
+    pub fn cpu_fan() -> Option<Self> {
+        let hwmon = find_sensor_path(&CPU_FAN0)?;
+        validate_path(hwmon, "fan1_input").map(|path| Self { path })
     }
 
-    pub fn cpu_fan_path(&self) -> Option<&Path> {
-        self.cpu_fan_path.as_deref()
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
-    pub fn read_cpu_temperature(&self) -> Option<f64> {
-        let path = self.cpu_temp_path.as_ref()?;
-
-        if !path.exists() {
-            return None;
-        }
-
-        let content = read_to_string(path).ok()?;
-        let milli_celsius: i64 = content.trim().parse().ok()?;
-
-        Some(milli_celsius as f64 / 1000.0)
-    }
-
-    pub fn read_cpu_fan_speed(&self) -> Option<i32> {
-        let path = self.cpu_fan_path.as_ref()?;
-
-        if !path.exists() {
-            return None;
-        }
-
-        let content = read_to_string(path).ok()?;
-        content.trim().parse::<i32>().ok()
-    }
-
-    fn detect_cpu_temp_path() -> Option<PathBuf> {
-        let hwmon = match find_sensor_path(&CPU_TEM0) {
-            Some(p) => p,
-            None => match find_sensor_path(&CPU_TEM1) {
-                Some(p) => p,
-                None => return None
-            }
-        };
-
-        validate_path(hwmon, "temp1_input")
-    }
-
-    fn detect_cpu_fan_path() -> Option<PathBuf> {
-        let hwmon = match find_sensor_path(&CPU_FAN0) {
-            Some(p) => p,
-            None => return None
-        };
-
-        validate_path(hwmon, "fan1_input")
-    }
-
-    pub fn list_available_sensors() -> Vec<SensorInfo> {
-        let mut sensors = Vec::new();
-
-        if let Ok(entries) = read_dir("/sys/class/hwmon") {
-            for entry in entries.flatten() {
-                let hwmon = entry.path();
-
-                if !hwmon.is_dir() {
-                    continue;
-                }
-
-                let name = read_to_string(hwmon.join("name"))
-                    .map(|s| s.trim().to_owned())
-                    .unwrap_or_else(|_| "unknown".to_owned());
-
-                if let Ok(files) = read_dir(&hwmon) {
-                    for file in files.flatten() {
-                        let path = file.path();
-
-                        let Some(filename) = path.file_name().and_then(|f| f.to_str()) else { continue; };
-
-                        if is_temp_input(filename) {
-                            sensors.push(SensorInfo {
-                                path,
-                                name: name.clone(),
-                                sensor_type: "temperature".to_owned(),
-                            });
-                        } else if is_fan_input(filename) {
-                            sensors.push(SensorInfo {
-                                path,
-                                name: name.clone(),
-                                sensor_type: "fan".to_owned(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Ok(entries) = read_dir("/sys/class/thermal") {
-            for entry in entries.flatten() {
-                let zone = entry.path();
-
-                if !zone.is_dir() {
-                    continue;
-                }
-
-                let Some(dirname) = zone.file_name().and_then(|name| name.to_str()) else { continue; };
-
-                if !dirname.starts_with("thermal_zone") {
-                    continue;
-                }
-
-                let temp_path = zone.join("temp");
-
-                if !temp_path.exists() {
-                    continue;
-                }
-
-                let sensor_name = read_to_string(zone.join("type"))
-                    .map(|s| s.trim().to_owned())
-                    .unwrap_or_else(|_| "thermal_zone".to_owned());
-
-                sensors.push(SensorInfo {
-                    path: temp_path,
-                    name: sensor_name,
-                    sensor_type: "temperature".to_owned(),
-                });
-            }
-        }
-
-        sensors
+    /// The raw reading: thousandths of a degree Celsius, or RPM.
+    pub fn read(&self) -> io::Result<i32> {
+        read_to_string(&self.path)?
+            .trim()
+            .parse()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 

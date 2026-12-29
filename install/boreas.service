@@ -1,12 +1,77 @@
 [Unit]
-Description=BOREAS Display Daemon
-After=multi-user.target
+Description=CPU temperature on the BOREAS cooler display
+# Start and stop together with the display itself.
+BindsTo=dev-boreas.device
+After=dev-boreas.device
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-ExecStart=/usr/local/bin/boreas /etc/boreas/config.json
+Type=exec
+# Settings: see "boreas --help". After a change, run
+#   sudo systemctl daemon-reload && sudo systemctl restart boreas
+ExecStart=/boreas --alarm 95
 Restart=on-failure
-RestartSec=5
+RestartSec=2
+
+# systemd opens the display and passes on the connection before it switches to
+# a throwaway user. That user may not open the display, and has no entry for it
+# in /dev. DeviceAllow is needed for systemd's own opening step, which already
+# counts as part of this service. All other hardware devices are blocked.
+OpenFile=/dev/boreas:display
+DeviceAllow=/dev/boreas rw
+DevicePolicy=closed
+PrivateDevices=yes
+DynamicUser=yes
+
+# No network
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+
+# This folder is the whole filesystem as far as the program can tell. It holds
+# only the program, and systemd adds /sys (sensors), /proc, and a /dev with
+# stand-ins such as /dev/null. The three system files are the shared libraries
+# the program needs (paths for Debian, Ubuntu and Pop!_OS on x86-64). Nothing
+# else is visible or can be executed.
+RootDirectory=/usr/local/lib/boreas
+MountAPIVFS=yes
+BindReadOnlyPaths=/usr/lib/x86_64-linux-gnu/libc.so.6
+BindReadOnlyPaths=/usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+BindReadOnlyPaths=/lib64/ld-linux-x86-64.so.2
+NoExecPaths=/
+ExecPaths=/boreas
+ExecPaths=/usr/lib/x86_64-linux-gnu/libc.so.6
+ExecPaths=/usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+ExecPaths=/lib64/ld-linux-x86-64.so.2
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+
+# No privileges, and no way to gain any
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+# No view of, or influence on, the rest of the system
+ProtectProc=invisible
+ProcSubset=pid
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+MemoryMax=32M
+TasksMax=8
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=dev-boreas.device

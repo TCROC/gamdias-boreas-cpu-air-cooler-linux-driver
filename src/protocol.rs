@@ -36,7 +36,7 @@ pub mod boreas_protocol {
     pub const PACKET_SIZE: usize = 64;
 
     pub fn build_temperature_packet(temperature: f64, celsius: bool, flashing: bool) -> [u8; PACKET_SIZE] {
-        let value = ((temperature * 10.0) as i32).clamp(0, 9999);
+        let value = ((temperature * 10.0).round() as i32).clamp(0, 9999);
         let (d1, d2, d3, d4) = extract_digits(value, 2);
         build_packet(d1, d2, d3, d4, true, if celsius { UNIT_CELSIUS } else { UNIT_FAHRENHEIT }, true, MODE_TEMPERATURE, flashing)
     }
@@ -45,6 +45,11 @@ pub mod boreas_protocol {
         let value = rpm.clamp(0, 9999);
         let (d1, d2, d3, d4) = extract_digits(value, 3);
         build_packet(d1, d2, d3, d4, false, 0x00, false, MODE_FAN, flashing)
+    }
+
+    /// Clears the digits, so that a reading that is no longer current is not left on show.
+    pub fn build_blank_packet() -> [u8; PACKET_SIZE] {
+        build_packet(BLANK_DIGIT, BLANK_DIGIT, BLANK_DIGIT, BLANK_DIGIT, false, UNIT_CELSIUS, false, MODE_TEMPERATURE, false)
     }
 
     pub fn build_init_packet() -> [u8; PACKET_SIZE] {
@@ -102,5 +107,62 @@ pub mod boreas_protocol {
 
     fn calculate_checksum(packet: &[u8; PACKET_SIZE]) -> u8 {
         packet[0..12].iter().fold(0u8, |acc, &x| acc.wrapping_add(x))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boreas_protocol::*;
+
+    const BLANK: u8 = 0x20;
+
+    fn check(packet: [u8; PACKET_SIZE], expected: [u8; 12]) {
+        assert_eq!(packet[..12], expected);
+        let sum = expected.iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
+        assert_eq!(packet[12], sum, "checksum");
+        assert!(packet[13..].iter().all(|&b| b == 0), "padding");
+    }
+
+    #[test]
+    fn celsius() {
+        check(build_temperature_packet(54.0, true, false),
+              [0x3A, 0xB5, 1, BLANK, 5, 4, 0, 1, 1, 1, 0, 0]);
+        check(build_temperature_packet(100.0, true, true),
+              [0x3A, 0xB5, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn fahrenheit() {
+        check(build_temperature_packet(celsius_to_fahrenheit(37.0), false, false),
+              [0x3A, 0xB5, 1, BLANK, 9, 8, 6, 1, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn every_tenth_of_a_degree_is_exact() {
+        for tenths in 1000..=9999 {
+            let p = build_temperature_packet(tenths as f64 / 10.0, true, false);
+            let shown = p[3..7].iter().fold(0, |acc, &d| acc * 10 + d as i32);
+            assert_eq!(shown, tenths);
+        }
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        check(build_temperature_packet(-5.0, true, false),
+              [0x3A, 0xB5, 1, BLANK, BLANK, 0, 0, 1, 1, 1, 0, 0]);
+        check(build_fan_packet(12345, false),
+              [0x3A, 0xB5, 1, 9, 9, 9, 9, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn fan() {
+        check(build_fan_packet(850, false),
+              [0x3A, 0xB5, 1, BLANK, 8, 5, 0, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn blank() {
+        check(build_blank_packet(),
+              [0x3A, 0xB5, 1, BLANK, BLANK, BLANK, BLANK, 0, 1, 0, 0, 0]);
     }
 }

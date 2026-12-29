@@ -1,3 +1,5 @@
-# GAMDIAS BOREAS M2-51D Display
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b80", ATTRS{idProduct}=="b554", MODE="0666"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1b80", ATTRS{idProduct}=="b554", MODE="0666"
+# GAMDIAS BOREAS / Rosewill RWGCM2-51D cooler display.
+# Gives it a fixed name, /dev/boreas, and lets systemd follow it. Permissions
+# are deliberately left alone: the display stays accessible to root only, and
+# systemd hands the open connection to boreas.service.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b80", ATTRS{idProduct}=="b554|b53a", SYMLINK+="boreas", TAG+="systemd"
